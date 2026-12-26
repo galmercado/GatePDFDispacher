@@ -33,8 +33,9 @@ from .auth import (
 from . import lines as linesmod
 from .google_auth import GoogleAuthError, fetch_profile
 from .database import SessionLocal, get_db, init_db
-from .models import AppSetting, Attendee, DispatchBatch, DispatchItem, InboxEntry, TicketSource, Event, ImportIssue, OrphanMessage, Role, SentMessage, SpareTicket, WhatsAppLine, Member, TicketBundle, Ticket, User, utcnow
+from .models import ApiKey, AppSetting, Attendee, DispatchBatch, DispatchItem, InboxEntry, TicketSource, Event, ImportIssue, OrphanMessage, Role, SentMessage, SpareTicket, WhatsAppLine, Member, TicketBundle, Ticket, User, utcnow
 from .messages import ticket_caption
+from . import api as apimod
 from . import inbox as inboxmod
 from . import lab as labmod
 from .inbox import match_or_create_event
@@ -235,6 +236,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Gate - Event Ticketing & Door Vetting", lifespan=lifespan)
+app.include_router(apimod.router)
+app.add_exception_handler(apimod.ApiError, apimod.handle_api_error)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -871,60 +874,6 @@ async def upload_tickets_from_drive(
     report.done()
     return render(request, "manage.html", manage_ctx(db, user, event, messages=msgs, errors=errors),
                   status=422 if errors and not msgs else 200)
-
-
-def api_error(status: int, detail: str) -> JSONResponse:
-    return JSONResponse({"ok": False, "error": detail}, status_code=status)
-
-
-@app.post("/api/tickets")
-async def api_upload_tickets(
-    request: Request, file: UploadFile = File(None), header: str = Form(""), url: str = Form(""),
-    db: Session = Depends(get_db),
-):
-    """Automatic ticket upload from another service. Authenticate with the TICKETS_API_KEY (header X-API-Key or
-    'Authorization: Bearer'). Send multipart form data: `file` (the PDF) or `url` (a Google Drive link), and `header`
-    (the mail subject / title, e.g. 'קיבלת כרטיסים למכבי ראפיד ת"א - עירוני קריית אתא - לא מסומן'). The opponent comes
-    from the header, date and venue from the first page; the event is created when it does not exist yet."""
-    if not config.TICKETS_API_KEY:
-        return api_error(503, "The upload API is switched off: set TICKETS_API_KEY.")
-    given = request.headers.get("x-api-key") or request.headers.get("authorization", "").removeprefix("Bearer ").strip()
-    if not given or not secrets.compare_digest(given.encode(), config.TICKETS_API_KEY.encode()):
-        return api_error(401, "Wrong or missing API key.")
-    header = header or (file.filename if file and file.filename else "")
-    try:
-        info = parse_ticket_header(header)
-    except ValueError as exc:
-        return api_error(422, f"header: {exc}")
-    try:
-        if file is not None and file.filename:
-            content = await file.read(config.MAX_PDF_BYTES + 1)
-            if len(content) > config.MAX_PDF_BYTES:
-                return api_error(413, f"File is too large ({config.MAX_PDF_BYTES // (1024 * 1024)} MB max).")
-        elif url:
-            content = await fetch_drive_pdf(url)
-        else:
-            return api_error(422, "Send the PDF as `file` or a Google Drive link as `url`.")
-        meta = read_ticket_meta(content)
-        event, created, problem = match_or_create_event(db, info, meta)
-        if event is None:
-            return api_error(422, problem)
-        digest = f"tkh.{event.id}.{hashlib.sha256(content).hexdigest()[:24]}"
-        if db.get(AppSetting, digest) and (db.query(Ticket).filter(Ticket.event_id == event.id).first()
-                                           or db.query(SpareTicket).filter(SpareTicket.event_id == event.id).first()):
-            return {"ok": True, "duplicate": True, "event_id": event.id, "event": event.name,
-                    "message": "This exact file was uploaded before - nothing changed."}
-        result = await asyncio.to_thread(add_ticket_pdf, db, event.id, content)
-    except (DriveError, PdfProcessingError) as exc:
-        return api_error(422, str(exc))
-    db.merge(AppSetting(key=digest, value=utcnow().isoformat()))
-    db.commit()
-    return {"ok": True, "duplicate": False, "created_event": created, "event_id": event.id, "event": event.name,
-            "date": event.event_date.isoformat(timespec="minutes"), "location": event.location, "opponent": info["opponent"],
-            "seating": info["seating"], "pages": result["pages"], "assigned": result["assigned"],
-            "spare": result["spare"], "missing": result["missing"],
-            "duplicate_pages": [{"page": n, "same_code_as": of} for n, of in result["duplicates"]],
-            "pages_without_readable_code": result["unreadable"]}
 
 
 @app.api_route("/events/{event_id}/tickets/audit", methods=["GET", "POST"], response_class=HTMLResponse)
@@ -2001,6 +1950,34 @@ def lab_item_preview(item_id: int, user: User = Depends(require_admin), db: Sess
     if png is None:
         raise HTTPException(404, "No preview available")
     return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
+
+
+# --------------------------------------------------------------------------- API keys (automation API)
+
+def api_keys_ctx(request: Request, db: Session, user: User, **extra) -> dict:
+    keys = db.query(ApiKey).order_by(ApiKey.revoked, ApiKey.id.desc()).all()
+    return {"user": user, "keys": keys, "base_url": public_base_url(request), "legacy_key": bool(config.TICKETS_API_KEY),
+            "messages": [], "errors": [], "new_key": None, **extra}
+
+
+@app.get("/api-keys", response_class=HTMLResponse)
+def api_keys_page(request: Request, user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return render(request, "api_keys.html", api_keys_ctx(request, db, user))
+
+
+@app.post("/api-keys", response_class=HTMLResponse)
+def api_keys_create(request: Request, name: str = Form(""), user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    row, key = apimod.create_key(db, name)
+    return render(request, "api_keys.html", api_keys_ctx(request, db, user, new_key=key, messages=[f"Key “{row.name}” created."]))
+
+
+@app.post("/api-keys/{key_id}/revoke", response_class=HTMLResponse)
+def api_keys_revoke(key_id: int, request: Request, user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    row = db.get(ApiKey, key_id)
+    if row is not None:
+        row.revoked = True
+        db.commit()
+    return render(request, "api_keys.html", api_keys_ctx(request, db, user, messages=["Key revoked - it stops working at once."]))
 
 
 @app.get("/lines", response_class=HTMLResponse)

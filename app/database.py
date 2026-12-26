@@ -81,6 +81,10 @@ def migrate(bind: Engine) -> None:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN qr_code VARCHAR(600) NOT NULL DEFAULT ''"))
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN file_hash VARCHAR(64) NOT NULL DEFAULT ''"))
                 conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_qr_code ON {table} (qr_code)"))
+    if "events" in names and "api_ref" not in {c["name"] for c in insp.get_columns("events")}:
+        with bind.begin() as conn:
+            conn.execute(text("ALTER TABLE events ADD COLUMN api_ref VARCHAR(120)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_events_api_ref ON events (api_ref)"))
     if "tickets" in names and "send_failed" not in {c["name"] for c in insp.get_columns("tickets")}:
         with bind.begin() as conn:
             conn.execute(text("ALTER TABLE tickets ADD COLUMN send_failed BOOLEAN NOT NULL DEFAULT 0"))

@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}API keys{% endblock %}
+{% block content %}
+{% set field = "w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-base text-white outline-none focus:border-brand-400" %}
+{% set label = "mb-1 block text-xs font-medium uppercase tracking-wide text-slate-400" %}
+<a href="/events" class="mb-3 inline-flex items-center gap-1 text-sm text-slate-400 hover:text-white"><i class="ph ph-arrow-left"></i> Events</a>
+<h1 class="text-2xl font-bold text-white"><i class="ph ph-key text-brand-400"></i> API keys</h1>
+<p class="mb-4 mt-1 text-sm text-slate-400">Let another system - your Google job (Apps Script or Python) - create matches and add ticket PDFs by itself. Each system gets its own key; a key can be revoked at any time.</p>
+
+{% for m in messages %}<div class="mb-3 flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200" role="status"><i class="ph-fill ph-check-circle"></i> {{ m }}</div>{% endfor %}
+{% if new_key %}
+<div class="mb-4 rounded-2xl border border-amber-400/50 bg-amber-400/10 p-4">
+  <p class="mb-2 text-sm font-semibold text-amber-200"><i class="ph-fill ph-warning"></i> Copy this key now - it is shown only once.</p>
+  <div class="flex gap-2"><input id="newkey" readonly value="{{ new_key }}" dir="ltr" class="{{ field }} font-mono text-sm" onclick="this.select()">
+    <button type="button" class="shrink-0 rounded-xl bg-amber-400 px-4 font-semibold text-amber-950" onclick="navigator.clipboard.writeText(document.getElementById('newkey').value); showToast('Copied')">Copy</button></div>
+</div>
+{% endif %}
+
+<section class="mb-5 rounded-2xl border border-slate-800 bg-slate-900 p-4">
+  <form method="post" action="/api-keys" class="flex gap-2">
+    <input name="name" maxlength="64" required placeholder="Name, e.g. Google Drive job" aria-label="Name of the key" class="{{ field }}">
+    <button class="shrink-0 rounded-xl bg-brand-500 px-4 font-semibold text-white hover:bg-brand-600"><i class="ph-bold ph-plus"></i> New key</button>
+  </form>
+  <ul class="mt-4 divide-y divide-slate-800 text-sm">
+    {% for k in keys %}
+    <li class="flex flex-wrap items-center justify-between gap-2 py-2.5">
+      <div class="min-w-0"><p class="truncate font-medium {{ 'text-slate-500 line-through' if k.revoked else 'text-white' }}">{{ k.name }} <span class="font-mono text-xs text-slate-500">{{ k.prefix }}…</span></p>
+        <p class="text-xs text-slate-500">created {{ k.created_at.strftime('%d/%m/%Y') }} · {% if k.last_used_at %}last used {{ k.last_used_at.strftime('%d/%m %H:%M') }} UTC{% else %}never used{% endif %}</p></div>
+      {% if not k.revoked %}<form method="post" action="/api-keys/{{ k.id }}/revoke" onsubmit="return confirm('Revoke this key? Systems using it stop working immediately.')"><button class="rounded-lg border border-rose-500/40 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/10">Revoke</button></form>
+      {% else %}<span class="text-xs text-slate-500">revoked</span>{% endif %}
+    </li>
+    {% else %}<li class="py-4 text-center text-slate-400">No key yet.</li>{% endfor %}
+  </ul>
+  {% if legacy_key %}<p class="mt-3 text-xs text-slate-500">The old single key from <code>TICKETS_API_KEY</code> in .env still works as well.</p>{% endif %}
+</section>
+
+<section class="rounded-2xl border border-slate-800 bg-slate-900 p-4 text-sm text-slate-300">
+  <h2 class="mb-2 font-semibold text-white">How the job uses it</h2>
+  <p class="mb-2">Base address: <code class="text-brand-400" dir="ltr">{{ base_url }}</code>. Send the key in the <code>Authorization: Bearer &lt;key&gt;</code> header (always over https).</p>
+  <ul class="mb-3 list-inside list-disc space-y-1 text-slate-400">
+    <li><code>GET /api/v1/ping</code> - checks the key and the address.</li>
+    <li><code>POST /api/v1/events</code> - creates a match: <code>opponent</code>, <code>date</code>, optional <code>location</code>, <code>ref</code>. Returns the existing one if it is already there.</li>
+    <li><code>POST /api/v1/tickets</code> - adds a PDF (<code>file</code>, or a Drive link in <code>url</code>) to a match - <code>event_id</code>, or <code>opponent</code> + <code>date</code> (the match is created if new), or a <code>header</code>. <code>ref</code> (e.g. the Drive file id) makes a retry harmless.</li>
+    <li><code>GET /api/v1/events</code> and <code>/api/v1/events/{id}</code> - the matches and how many tickets are placed / missing.</li>
+  </ul>
+  <p class="text-slate-400">Ready-made clients: <code>scripts/gate_client.py</code> (Python) and <code>scripts/gate_client.gs</code> (Google Apps Script) - see the README, section <i>Automatic upload from a Google job</i>.</p>
+</section>
+{% endblock %}

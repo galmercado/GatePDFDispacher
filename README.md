@@ -212,6 +212,43 @@ use the same WhatsApp login and kick each other out. The QR popup no longer asks
 (WhatsApp restarts it right after the scan), which was one way to cause this. To clear a loop that is already running:
 `docker compose restart evolution-api`, or on the Lines page press **Reset session** for that line and scan the QR code **once**.
 
+## Automatic upload from a Google job (API)
+
+Your Google job can create the match **and** add its ticket PDFs by itself - no manual upload.
+
+1. **Create a key**: top bar -> key icon (*API keys*, admins only) -> *New key*. Copy it when it is shown (it is stored only as a hash; revoke it there at any time).
+   Use one key per system. The old `TICKETS_API_KEY` from `.env` still works too.
+2. **Send it** in every request as `Authorization: Bearer gk_...` (or `X-API-Key`), always over https. Answers are JSON: `{"ok": true, ...}` or `{"ok": false, "error": "..."}`
+   with a matching status (401 wrong key, 404 unknown match, 413 too large, 422 bad data, 503 no key exists yet).
+
+**Python** (`scripts/gate_client.py`, needs `pip install requests`; runs anywhere - Colab, a Cloud Function, a cron box):
+
+```python
+from gate_client import GateClient
+gate = GateClient("https://gatetickets.duckdns.org", GATE_KEY)
+gate.ping()
+match = gate.create_event("הפועל אילת", "2026-12-30T20:30", location="היכל מנורה מבטחים", ref="job-2026-12-30")
+gate.add_tickets("tickets.pdf", event_id=match["event_id"], ref=drive_file_id)       # a local file ...
+gate.add_tickets(drive_url="https://drive.google.com/file/d/<id>/view", opponent="הפועל אילת", date="2026-12-30", ref=drive_file_id)   # ... or a Drive link
+```
+
+The same from a shell: `GATE_URL=... GATE_KEY=... python scripts/gate_client.py tickets tickets.pdf --opponent "הפועל אילת" --date 2026-12-30T20:30 --ref my-file-id`.
+
+**Google Apps Script** (`scripts/gate_client.gs`): paste it into your script project, set `GATE_URL` and `GATE_KEY` in *Project Settings -> Script properties*,
+run `gatePing()`, put your folder id into `WATCH_FOLDER_ID` and add a time-driven trigger for `gateProcessFolder`. Each PDF goes up as a multipart blob (files over
+40 MB are shared as "anyone with the link" and the **server** downloads them from Drive) with the Drive file id as `ref`, so every file is added exactly once.
+
+**Endpoints**
+
+| Call | What it does |
+|---|---|
+| `GET /api/v1/ping` | checks the key and address |
+| `POST /api/v1/events` | `opponent` (or `name`), `date` (`2026-12-30`, `2026-12-30T20:30`, `30/12/2026 20:30`), `location`, `ref`. Creates the match, or returns the existing one (same `ref`, or same opponent on the same day) - `201` when new, `200` when it existed |
+| `POST /api/v1/tickets` | the PDF as `file` (multipart), `file_base64` (JSON) or `url` (a Drive link the server downloads itself), plus the match: `event_id`, **or** `opponent` + `date` (+ `location`, `name`, `event_ref`; created if new), **or** a `header` such as `קיבלת כרטיסים למכבי ת"א - הפועל אילת - לא מסומן` (opponent from it, date and venue from the PDF's first page). Optional: `ref` (idempotency - the same `ref` is never added twice to a match), `priority` (a category to serve first) |
+| `GET /api/v1/events[?upcoming=0]` , `GET /api/v1/events/{id}` | the matches with guests, ticket pages, spare pages and tickets still missing |
+
+`POST /api/tickets` (the earlier address) keeps working. Pages are split, compressed, checked for duplicate QR codes and handed to guests by category priority exactly like a manual upload.
+
 ## Site settings (admin)
 
 The **Settings** page (sliders icon) edits the main constants without touching files: the **ticket message wording** (greetings, main sentence, ticket counter, date line,

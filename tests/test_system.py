@@ -1,6 +1,7 @@
 """System tests: bulk import validation, PDF splitting and RBAC isolation."""
 import io
 import json
+import base64
 import re
 import os
 import tempfile
@@ -3548,3 +3549,145 @@ def test_inbox_simulation_can_fetch_the_pdf_from_google_drive(admin, event_id, s
     r = admin.post("/lab/simulate-inbox", data={"source_id": sid, "drive_links": "https://drive.google.com/file/d/simsimsim12/view"}, files=[])
     assert r.status_code == 200 and "Inbox result for tickets-1.pdf: accepted" in r.text
     assert len(stored_pages(event_id)) == 2
+
+
+# --------------------------------------------------------------------------- automation API (/api/v1)
+
+@pytest.fixture()
+def api(client, admin, monkeypatch):
+    """A fresh API key created through the admin page; returns (headers, plain key). Keys are removed afterwards."""
+    from app.models import ApiKey
+    monkeypatch.setattr(config, "TICKETS_API_KEY", "")
+    with SessionLocal() as db:
+        db.query(ApiKey).delete()
+        db.commit()
+    page = admin.post("/api-keys", data={"name": "Google job"}).text
+    key = re.search(r'value="(gk_[\w-]+)"', page).group(1)
+    yield {"Authorization": f"Bearer {key}"}, key
+    with SessionLocal() as db:
+        db.query(ApiKey).delete()
+        db.commit()
+
+
+def test_api_keys_are_created_shown_once_stored_hashed_and_can_be_revoked(client, admin, doorman, api):
+    from app.models import ApiKey
+    headers, key = api
+    assert doorman.get("/api-keys").status_code == 403 and doorman.post("/api-keys", data={"name": "x"}).status_code == 403
+    with SessionLocal() as db:
+        row = db.query(ApiKey).one()
+        assert row.name == "Google job" and row.key_hash != key and key not in row.key_hash and row.prefix == key[:10]
+        row_id = row.id
+    page = admin.get("/api-keys").text
+    assert "Google job" in page and key not in page                         # the key itself is never shown again
+    ping = client.get("/api/v1/ping", headers=headers).json()
+    assert ping["ok"] is True and ping["key"] == "Google job"
+    assert client.get("/api/v1/ping", headers={"X-API-Key": key}).status_code == 200      # either header works
+    with SessionLocal() as db:
+        assert db.get(ApiKey, row_id).last_used_at is not None
+    assert client.get("/api/v1/ping").status_code == 401 and client.get("/api/v1/ping", headers={"Authorization": "Bearer nope"}).status_code == 401
+    admin.post(f"/api-keys/{row_id}/revoke")
+    r = client.get("/api/v1/ping", headers=headers)
+    assert r.status_code == 401 and r.json()["ok"] is False
+
+
+def test_api_is_off_without_any_key(client, monkeypatch):
+    from app.models import ApiKey
+    monkeypatch.setattr(config, "TICKETS_API_KEY", "")
+    with SessionLocal() as db:
+        db.query(ApiKey).delete()
+        db.commit()
+    r = client.get("/api/v1/ping", headers={"Authorization": "Bearer x"})
+    assert r.status_code == 503 and "switched off" in r.json()["error"]
+
+
+def test_api_creates_a_match_once_and_lists_it(client, api):
+    headers, _ = api
+    r = client.post("/api/v1/events", json={"opponent": "הפועל אילת", "date": "2031-03-05T19:30", "location": "פיס ארנה", "ref": "job-1"}, headers=headers)
+    body = r.json()
+    assert r.status_code == 201 and body["created"] is True and body["name"] == "מכבי תל אביב נגד הפועל אילת"
+    assert body["date"] == "2031-03-05T19:30" and body["location"] == "פיס ארנה" and body["ref"] == "job-1"
+    again = client.post("/api/v1/events", json={"opponent": "הפועל אילת", "date": "05/03/2031 19:30"}, headers=headers)     # same game, other spelling of the date
+    assert again.status_code == 200 and again.json()["created"] is False and again.json()["event_id"] == body["event_id"]
+    assert client.post("/api/v1/events", json={"opponent": "x", "date": "tomorrow"}, headers=headers).status_code == 422
+    assert client.post("/api/v1/events", json={"date": "2031-03-05"}, headers=headers).status_code == 422
+    assert client.post("/api/v1/events", json={"opponent": "הפועל אילת"}, headers=headers).status_code == 422
+    day_only = client.post("/api/v1/events", json={"opponent": "מכבי חיפה", "date": "2031-04-01"}, headers=headers).json()
+    assert day_only["date"] == "2031-04-01T20:00"                                          # no time given: 20:00
+    listing = client.get("/api/v1/events?limit=200", headers=headers).json()["events"]
+    assert body["event_id"] in [e["event_id"] for e in listing]
+    one = client.get(f"/api/v1/events/{body['event_id']}", headers=headers).json()
+    assert one["ticket_pages"] == 0 and client.get("/api/v1/events/999999", headers=headers).status_code == 404
+
+
+def test_api_adds_a_pdf_and_creates_the_match_from_it(client, api):
+    pytest.importorskip("zxingcpp")
+    headers, _ = api
+    pdf = coded_pdf(["API2-A", "API2-B", "API2-C"])
+    r = client.post("/api/v1/tickets", data={"opponent": "עירוני נס ציונה", "date": "2031-05-10T21:00", "ref": "drive-file-1", "priority": "פתוח"},
+                    files={"file": ("t.pdf", pdf, "application/pdf")}, headers=headers)
+    body = r.json()
+    assert r.status_code == 200 and body["created_event"] is True and body["pages"] == 3 and body["event"] == "מכבי תל אביב נגד עירוני נס ציונה"
+    assert body["date"] == "2031-05-10T21:00" and body["spare"] == 3 and body["duplicate_pages"] == []
+    # the same Drive file again (a retry): nothing happens; a different file for the same game goes to the same match
+    again = client.post("/api/v1/tickets", data={"opponent": "עירוני נס ציונה", "date": "2031-05-10", "ref": "drive-file-1"},
+                        files={"file": ("t.pdf", pdf, "application/pdf")}, headers=headers).json()
+    assert again["duplicate"] is True and again["event_id"] == body["event_id"]
+    more = client.post("/api/v1/tickets", json={"event_id": body["event_id"], "ref": "drive-file-2", "filename": "b.pdf",
+                                                "file_base64": base64.b64encode(coded_pdf(["API2-C", "API2-D"])).decode()}, headers=headers).json()
+    assert more["ok"] and more["pages"] == 1 and more["duplicate_pages"] == [{"page": 1, "same_code_as": "page 3"}] and more["spare"] == 4
+    status = client.get(f"/api/v1/events/{body['event_id']}", headers=headers).json()
+    assert status["spare_pages"] == 4
+
+
+def test_api_adds_a_pdf_from_a_google_drive_link_and_validates_the_request(client, api, monkeypatch):
+    headers, _ = api
+    from app import api as api_module
+
+    async def fake_fetch(link, client=None, progress=None):
+        if "bad" in link:
+            raise api_module.DriveError("not shared")
+        return make_pdf(2)
+
+    monkeypatch.setattr(api_module, "fetch_drive_pdf", fake_fetch)
+    r = client.post("/api/v1/tickets", json={"url": "https://drive.google.com/file/d/goodgood1234/view", "opponent": "בני הרצליה", "date": "2031-06-01T20:30"}, headers=headers)
+    assert r.status_code == 200 and r.json()["pages"] == 2 and r.json()["created_event"] is True
+    bad = client.post("/api/v1/tickets", json={"url": "https://drive.google.com/file/d/badbadbad123/view", "opponent": "בני הרצליה", "date": "2031-06-01"}, headers=headers)
+    assert bad.status_code == 422 and "not shared" in bad.json()["error"]
+    nopdf = client.post("/api/v1/tickets", data={"opponent": "x", "date": "2031-06-01"}, files={"file": ("a.txt", b"hello", "text/plain")}, headers=headers)
+    assert nopdf.status_code == 422 and "not a PDF" in nopdf.json()["error"]
+    nomatch = client.post("/api/v1/tickets", files={"file": ("a.pdf", make_pdf(1), "application/pdf")}, headers=headers)
+    assert nomatch.status_code == 422 and "Say which match" in nomatch.json()["error"]
+    assert client.post("/api/v1/tickets", data={"event_id": "99999"}, files={"file": ("a.pdf", make_pdf(1), "application/pdf")}, headers=headers).status_code == 404
+    assert client.post("/api/v1/tickets", data={"opponent": "x", "date": "2031-06-01"}, headers=headers).status_code == 422       # no PDF at all
+    # a header (like the old API) still works through the new route
+    hdr = client.post("/api/v1/tickets", data={"header": 'קיבלת כרטיסים למכבי ת"א - הפועל אילת - לא מסומן'},
+                      files={"file": ("a.pdf", make_pdf(1), "application/pdf")}, headers=headers)
+    assert hdr.status_code in (200, 422)
+
+
+def test_python_client_script_talks_to_the_api(client, api, tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gate_client", Path(__file__).parent.parent / "scripts" / "gate_client.py")
+    gate_client = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_client)
+    headers, key = api
+
+    class Session:                                        # the site's own test client plays "the network"
+        def request(self, method, url, headers=None, timeout=None, params=None, **kw):
+            return client.request(method, url.replace("http://site", ""), headers=headers, params=params, **kw)
+
+    gate = gate_client.GateClient("http://site", key, session=Session(), retries=0)
+    assert gate.ping()["ok"] is True
+    created = gate.create_event("הפועל גליל עליון", "2031-07-01T20:00", ref="job-7")
+    assert created["created"] is True
+    pdf = tmp_path / "t.pdf"
+    pdf.write_bytes(make_pdf(2))
+    added = gate.add_tickets(str(pdf), event_id=created["event_id"], ref="file-7")
+    assert added["pages"] == 2 and added["event_id"] == created["event_id"]
+    assert gate.add_tickets(str(pdf), event_id=created["event_id"], ref="file-7")["duplicate"] is True
+    assert any(e["event_id"] == created["event_id"] for e in gate.events(limit=200))
+    assert gate.event(created["event_id"])["ticket_pages"] == 2
+    wrong = gate_client.GateClient("http://site", "gk_wrong", session=Session(), retries=0)
+    with pytest.raises(gate_client.GateError) as err:
+        wrong.ping()
+    assert err.value.status == 401

@@ -42,6 +42,7 @@ class Event(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     lines_tested_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # pre-event WhatsApp line test done
     external_id: Mapped[str | None] = mapped_column(String(32), nullable=True)         # id of this game in the registration system
+    api_ref: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)   # key of the outside job that created this match (idempotency)
     tickets_purged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # ticket PDFs deleted after the retention period
 
     attendees: Mapped[list["Attendee"]] = relationship(
@@ -330,3 +331,17 @@ class DispatchItem(Base):
     message_id: Mapped[str] = mapped_column(String(128), default="")
     sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     unsent: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class ApiKey(Base):
+    """A key for the automation API (/api/v1). Only a hash is stored; the key itself is shown once, when it is created."""
+
+    __tablename__ = "api_keys"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(64))
+    prefix: Mapped[str] = mapped_column(String(12))                       # first characters, to recognise the key in the list
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
